@@ -33,7 +33,13 @@ impl Future for CountDown {
     type Output = &'static str;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        todo!()
+        let countdown = self.get_mut();
+        if countdown.count == 0 {
+            return Poll::Ready("liftoff!");
+        }
+        countdown.count -= 1;
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -57,7 +63,13 @@ impl Future for YieldOnce {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        todo!()
+        let future = self.get_mut();
+        if future.yielded {
+            return Poll::Ready(());
+        }
+        future.yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 

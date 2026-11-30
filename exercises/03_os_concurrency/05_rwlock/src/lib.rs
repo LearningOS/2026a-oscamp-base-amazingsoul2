@@ -23,19 +23,17 @@
 //!   until the writer runs.
 //!
 //! ## State (single atomic)
-//! We use one `AtomicU32`: low bits = reader count, two flags = writer holding / writer waiting.
+//! We use one `AtomicU32`: low bits count active readers, middle bits count waiting writers, and the high bit marks an active writer.
 //! All logic is implemented with compare_exchange and load/store; no use of `std::sync::RwLock`.
 
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Maximum number of concurrent readers (fits in state bits).
-const READER_MASK: u32 = (1 << 30) - 1;
-/// Bit set when a writer holds the lock.
-const WRITER_HOLDING: u32 = 1 << 30;
-/// Bit set when at least one writer is waiting (writer-priority: block new readers).
-const WRITER_WAITING: u32 = 1 << 31;
+const WAITING_ONE: u32 = 1 << 16;
+const READER_MASK: u32 = WAITING_ONE - 1;
+const WRITER_HOLDING: u32 = 1 << 31;
+const WAITING_MASK: u32 = !(READER_MASK | WRITER_HOLDING);
 
 /// Writer-priority read-write lock. Implemented from scratch; does not use `std::sync::RwLock`.
 pub struct RwLock<T> {
@@ -56,26 +54,63 @@ impl<T> RwLock<T> {
 
     /// Acquire a read lock. Blocks (spins) until no writer holds and no writer is waiting (writer-priority).
     ///
-    /// TODO: Implement read lock acquisition
-    /// 1. In a loop, load state (Acquire).
-    /// 2. If WRITER_HOLDING or WRITER_WAITING is set, spin_loop and continue (writer-priority: no new readers while writer waits).
-    /// 3. If reader count (state & READER_MASK) is already READER_MASK, spin and continue.
-    /// 4. Try compare_exchange(s, s + 1, AcqRel, Acquire); on success return RwLockReadGuard { lock: self }.
+    /// Increment the reader count only when neither active nor waiting writers
+    /// are present. The CAS checks the reader admission condition atomically.
     pub fn read(&self) -> RwLockReadGuard<'_, T> {
         // TODO
-        todo!()
+        loop {
+            let state = self.state.load(Ordering::Acquire);
+            if state & (WRITER_HOLDING | WAITING_MASK) == 0
+                && state & READER_MASK != READER_MASK
+                && self
+                    .state
+                    .compare_exchange_weak(state, state + 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return RwLockReadGuard { lock: self };
+            }
+            core::hint::spin_loop();
+        }
     }
 
     /// Acquire the write lock. Blocks until no readers and no other writer.
     ///
-    /// TODO: Implement write lock acquisition (writer-priority)
-    /// 1. Set WRITER_WAITING first: fetch_or(WRITER_WAITING, Release) so new readers will block.
-    /// 2. In a loop: load state; if any readers (READER_MASK) or WRITER_HOLDING, spin_loop and continue.
-    /// 3. Try compare_exchange(WRITER_WAITING, WRITER_HOLDING, ...) to take the lock; or compare_exchange(0, WRITER_HOLDING, ...) if a writer just released.
-    /// 4. On success return RwLockWriteGuard { lock: self }.
+    /// Register as a waiting writer before spinning. On acquisition consume
+    /// only this writer's place in the waiting count so other writers keep priority.
     pub fn write(&self) -> RwLockWriteGuard<'_, T> {
         // TODO
-        todo!()
+        loop {
+            let state = self.state.load(Ordering::Relaxed);
+            if state & WAITING_MASK != WAITING_MASK
+                && self
+                    .state
+                    .compare_exchange_weak(
+                        state,
+                        state + WAITING_ONE,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+
+        loop {
+            let state = self.state.load(Ordering::Acquire);
+            if state & (READER_MASK | WRITER_HOLDING) == 0 {
+                let acquired = (state - WAITING_ONE) | WRITER_HOLDING;
+                if self
+                    .state
+                    .compare_exchange_weak(state, acquired, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return RwLockWriteGuard { lock: self };
+                }
+            }
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -90,7 +125,7 @@ impl<T> Deref for RwLockReadGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        todo!()
+        unsafe { &*self.lock.data.get() }
     }
 }
 
@@ -98,7 +133,7 @@ impl<T> Deref for RwLockReadGuard<'_, T> {
 // Decrement reader count: self.lock.state.fetch_sub(1, Ordering::Release)
 impl<T> Drop for RwLockReadGuard<'_, T> {
     fn drop(&mut self) {
-        todo!()
+        self.lock.state.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -113,7 +148,7 @@ impl<T> Deref for RwLockWriteGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        todo!()
+        unsafe { &*self.lock.data.get() }
     }
 }
 
@@ -121,15 +156,16 @@ impl<T> Deref for RwLockWriteGuard<'_, T> {
 // Return mutable reference: unsafe { &mut *self.lock.data.get() }
 impl<T> DerefMut for RwLockWriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        todo!()
+        unsafe { &mut *self.lock.data.get() }
     }
 }
 
-// TODO: Implement Drop for RwLockWriteGuard
-// Clear writer bits so lock is free: self.lock.state.fetch_and(!(WRITER_HOLDING | WRITER_WAITING), Ordering::Release)
+// Preserve the pending writer count when releasing the write lock.
 impl<T> Drop for RwLockWriteGuard<'_, T> {
     fn drop(&mut self) {
-        todo!()
+        self.lock
+            .state
+            .fetch_and(!WRITER_HOLDING, Ordering::Release);
     }
 }
 

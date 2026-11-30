@@ -56,6 +56,9 @@ impl BumpAllocator {
     }
 
     /// Reset the allocator (free all allocated memory).
+    ///
+    /// The backing heap must be quiescent: all previous allocations must be
+    /// unused and no allocations may run concurrently with reset.
     pub fn reset(&self) {
         self.next.store(self.heap_start, Ordering::SeqCst);
     }
@@ -74,7 +77,26 @@ unsafe impl GlobalAlloc for BumpAllocator {
         // 5. Atomically update next to end using compare_exchange
         //    (if CAS fails, another thread raced — retry in a loop)
         // 6. Return the aligned address as a pointer
-        todo!()
+        let padding_mask = layout.align() - 1;
+        let mut next = self.next.load(Ordering::SeqCst);
+        loop {
+            let Some(aligned) = next.checked_add(padding_mask).map(|n| n & !padding_mask) else {
+                return null_mut();
+            };
+            let Some(end) = aligned.checked_add(layout.size()) else {
+                return null_mut();
+            };
+            if end > self.heap_end {
+                return null_mut();
+            }
+            match self
+                .next
+                .compare_exchange_weak(next, end, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return core::ptr::with_exposed_provenance_mut(aligned),
+                Err(actual) => next = actual,
+            }
+        }
     }
 
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {

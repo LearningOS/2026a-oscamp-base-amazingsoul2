@@ -34,6 +34,8 @@ pub const PTE_X: u64 = 1 << 3;
 
 /// PPN 在 PTE 中的偏移
 const PPN_SHIFT: u32 = 10;
+const PPN_MASK: u64 = (1 << 44) - 1;
+const LEAF_FLAGS: u64 = PTE_R | PTE_W | PTE_X;
 
 /// 页表节点：一个包含 512 个条目的数组
 #[derive(Clone)]
@@ -103,10 +105,41 @@ impl Sv39PageTable {
     /// 提示：右移 (12 + level * 9) 位，然后与 0x1FF 做掩码。
     pub fn extract_vpn(va: u64, level: usize) -> usize {
         // TODO: 从虚拟地址中提取指定级别的 VPN 索引
-        todo!()
+        ((va >> (12 + level * 9)) & 0x1ff) as usize
+    }
+
+    fn map_leaf(&mut self, va: u64, pa: u64, flags: u64, leaf_level: usize) {
+        let mut node_ppn = self.root_ppn;
+        for level in ((leaf_level + 1)..3).rev() {
+            let index = Self::extract_vpn(va, level);
+            let entry = self.nodes[&node_ppn].entries[index];
+            if entry & PTE_V == 0 {
+                let child = self.alloc_node();
+                self.nodes.get_mut(&node_ppn).unwrap().entries[index] =
+                    (child << PPN_SHIFT) | PTE_V;
+                node_ppn = child;
+            } else {
+                assert_eq!(
+                    entry & LEAF_FLAGS,
+                    0,
+                    "address already covered by a superpage"
+                );
+                node_ppn = (entry >> PPN_SHIFT) & PPN_MASK;
+            }
+        }
+
+        let index = Self::extract_vpn(va, leaf_level);
+        let slot = &mut self.nodes.get_mut(&node_ppn).unwrap().entries[index];
+        let previous = *slot;
+        *slot = (((pa >> 12) & PPN_MASK) << PPN_SHIFT) | (flags & 0x3ff);
+        if leaf_level == 1 && previous & (PTE_V | LEAF_FLAGS) == PTE_V {
+            // This 2 MiB leaf replaces the old table of 4 KiB pages.
+            self.nodes.remove(&((previous >> PPN_SHIFT) & PPN_MASK));
+        }
     }
 
     /// 建立从虚拟页到物理页的映射（4KB 页）。
+    /// 已有 2MB 大页覆盖该地址时会 panic。
     ///
     /// 参数：
     /// - `va`: 虚拟地址（会自动对齐到页边界）
@@ -119,7 +152,7 @@ impl Sv39PageTable {
         // 对于中间层级（level 2 和 level 1），如果对应 VPN 的页表项（PTE）无效（PTE_V == 0），
         // 则需要分配一个新的页表节点（使用 alloc_node），并将新节点的 PPN 写入当前 PTE（仅设置 PTE_V 标志）。
         // 最后在 level 0 的 PTE 中写入目标物理页号（pa >> 12）和 flags。
-        todo!()
+        self.map_leaf(va, pa, flags, 0);
     }
 
     /// 遍历三级页表，将虚拟地址翻译为物理地址。
@@ -141,7 +174,27 @@ impl Sv39PageTable {
         // 如果 PTE 是叶节点（即 R、W、X 标志位中有至少一个被置位），则可以直接使用该 PTE 中的物理页号（PPN）计算最终的物理地址。
         // 否则，该 PTE 指向下一级页表节点，继续遍历下一级。
         // 遍历到 level 0 时，PTE 必须是叶节点。
-        todo!()
+        let mut node_ppn = self.root_ppn;
+        for level in (0..3).rev() {
+            let Some(node) = self.nodes.get(&node_ppn) else {
+                return TranslateResult::PageFault;
+            };
+            let entry = node.entries[Self::extract_vpn(va, level)];
+            if entry & PTE_V == 0 {
+                return TranslateResult::PageFault;
+            }
+            let ppn = (entry >> PPN_SHIFT) & PPN_MASK;
+            if entry & LEAF_FLAGS != 0 {
+                let offset_mask = (1 << (12 + level * 9)) - 1;
+                let base = ppn << 12;
+                if base & offset_mask != 0 {
+                    return TranslateResult::PageFault;
+                }
+                return TranslateResult::Ok(base | (va & offset_mask));
+            }
+            node_ppn = ppn;
+        }
+        TranslateResult::PageFault
     }
 
     /// 建立大页映射（2MB superpage，在 level 1 设叶子 PTE）。
@@ -160,7 +213,7 @@ impl Sv39PageTable {
         // 你需要在 level 2 找到或创建中间页表节点，然后在 level 1 写入叶子 PTE。
         // 注意大页的物理页号计算方式与普通页相同（pa >> 12），
         // 但翻译时 offset 包含虚拟地址的低 21 位（VPN[0] 部分 + 12 位页内偏移）。
-        todo!()
+        self.map_leaf(va, pa, flags, 1);
     }
 }
 

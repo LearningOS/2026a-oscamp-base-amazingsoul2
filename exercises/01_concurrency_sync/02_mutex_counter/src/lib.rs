@@ -20,7 +20,22 @@ pub fn concurrent_counter(n_threads: usize, count_per_thread: usize) -> usize {
     // TODO: Spawn n_threads threads
     // TODO: In each thread, lock() and increment count_per_thread times
     // TODO: Join all threads, return final value
-    todo!()
+    let counter = Arc::new(Mutex::new(0));
+    let workers: Vec<_> = (0..n_threads)
+        .map(|_| {
+            let counter = Arc::clone(&counter);
+            thread::spawn(move || {
+                for _ in 0..count_per_thread {
+                    *counter.lock().unwrap() += 1;
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let total = *counter.lock().unwrap();
+    total
 }
 
 /// Add elements to a shared vector concurrently using multiple threads.
@@ -32,7 +47,19 @@ pub fn concurrent_collect(n_threads: usize) -> Vec<usize> {
     // TODO: Create Arc<Mutex<Vec<usize>>>
     // TODO: Each thread pushes its own id
     // TODO: After joining all threads, sort the result and return
-    todo!()
+    let collected = Arc::new(Mutex::new(Vec::with_capacity(n_threads)));
+    let workers: Vec<_> = (0..n_threads)
+        .map(|id| {
+            let collected = Arc::clone(&collected);
+            thread::spawn(move || collected.lock().unwrap().push(id))
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let mut values = Arc::try_unwrap(collected).unwrap().into_inner().unwrap();
+    values.sort_unstable();
+    values
 }
 
 #[cfg(test)]

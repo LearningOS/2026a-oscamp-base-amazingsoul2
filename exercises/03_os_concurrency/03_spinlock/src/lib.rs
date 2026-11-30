@@ -12,7 +12,10 @@
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Basic spin lock
+/// Basic spin lock with the exercise's manual lock/unlock API.
+/// Only the thread that acquired the lock may unlock it, after its last use of
+/// the returned reference. For a lock that enforces this with Rust lifetimes,
+/// see the separate RAII spin guard exercise.
 pub struct SpinLock<T> {
     locked: AtomicBool,
     data: UnsafeCell<T>,
@@ -41,7 +44,15 @@ impl<T> SpinLock<T> {
     /// Caller must ensure `unlock` is called after using the data.
     pub fn lock(&self) -> &mut T {
         // TODO
-        todo!()
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // The manual locking contract requires the caller to finish using this reference before unlocking.
+        unsafe { &mut *self.data.get() }
     }
 
     /// Release lock.
@@ -49,14 +60,17 @@ impl<T> SpinLock<T> {
     /// TODO: Set locked to false (using Release ordering)
     pub fn unlock(&self) {
         // TODO
-        todo!()
+        self.locked.store(false, Ordering::Release);
     }
 
     /// Try to acquire lock without spinning.
     /// Returns Some(&mut T) on success, None if lock is busy.
     pub fn try_lock(&self) -> Option<&mut T> {
         // TODO: Single compare_exchange attempt
-        todo!()
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        unsafe { Some(&mut *self.data.get()) }
     }
 }
 

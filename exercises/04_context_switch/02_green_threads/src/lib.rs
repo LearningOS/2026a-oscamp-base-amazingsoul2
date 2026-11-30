@@ -16,7 +16,7 @@
 
 #![cfg(target_arch = "riscv64")]
 
-use core::arch::naked_asm;
+use core::cell::Cell;
 
 /// Per-thread stack size. Slightly larger to avoid overflow under QEMU / test harness.
 const STACK_SIZE: usize = 1024 * 128;
@@ -52,61 +52,98 @@ struct GreenThread {
     ctx: TaskContext,
     state: ThreadState,
     _stack: Option<Vec<u8>>,
-    /// User entry; taken once when the thread is first scheduled and passed to `thread_wrapper`.
+    /// User entry, taken by `thread_wrapper` on first entry.
     entry: Option<extern "C" fn()>,
 }
 
-/// Set by the scheduler before switching to a new thread; `thread_wrapper` reads and calls it once.
-static mut CURRENT_THREAD_ENTRY: Option<extern "C" fn()> = None;
-
-/// Wrapper run as the initial `ra` for each green thread: call the user entry (from `CURRENT_THREAD_ENTRY`), then mark Finished and switch back.
-extern "C" fn thread_wrapper() {
-    let entry = unsafe { core::ptr::read(&raw const CURRENT_THREAD_ENTRY) };
-    if let Some(f) = entry {
-        unsafe { CURRENT_THREAD_ENTRY = None };
-        f();
+/// Run a fresh thread's entry, then finish it and transfer control.
+extern "C" fn thread_wrapper() -> ! {
+    let scheduler = SCHEDULER.get();
+    let entry = unsafe {
+        let scheduler = &mut *scheduler;
+        scheduler.threads[scheduler.current].entry.take().unwrap()
+    };
+    entry();
+    unsafe {
+        let active = &mut *scheduler;
+        active.threads[active.current].state = ThreadState::Finished;
+        Scheduler::schedule_next(scheduler);
     }
-    thread_finished();
+    unreachable!("a finished green thread was resumed");
 }
 
-/// Save current callee-saved regs into `old`, load from `new`, then `ret` to `new.ra`.
-/// Zero `a0`/`a1` before `ret` so we don't leak pointers into the new context.
-///
-/// Must be `#[unsafe(naked)]` to prevent the compiler from generating a prologue/epilogue.
 #[unsafe(naked)]
-unsafe extern "C" fn switch_context(_old: &mut TaskContext, _new: &TaskContext) {
-    naked_asm!(
-        "sd sp, 0(a0)",
-        "sd ra, 8(a0)",
-        "sd s0, 16(a0)",
-        "sd s1, 24(a0)",
-        "sd s2, 32(a0)",
-        "sd s3, 40(a0)",
-        "sd s4, 48(a0)",
-        "sd s5, 56(a0)",
-        "sd s6, 64(a0)",
-        "sd s7, 72(a0)",
-        "sd s8, 80(a0)",
-        "sd s9, 88(a0)",
-        "sd s10, 96(a0)",
-        "sd s11, 104(a0)",
-        "ld sp, 0(a1)",
-        "ld ra, 8(a1)",
-        "ld s0, 16(a1)",
-        "ld s1, 24(a1)",
-        "ld s2, 32(a1)",
-        "ld s3, 40(a1)",
-        "ld s4, 48(a1)",
-        "ld s5, 56(a1)",
-        "ld s6, 64(a1)",
-        "ld s7, 72(a1)",
-        "ld s8, 80(a1)",
-        "ld s9, 88(a1)",
-        "ld s10, 96(a1)",
-        "ld s11, 104(a1)",
-        "li a0, 0",
-        "li a1, 0",
-        "ret",
+unsafe extern "C" fn switch_context(_old: *mut TaskContext, _new: *const TaskContext) {
+    // Keep the hard-float ABI registers on the suspended stack. Fresh
+    // contexts jump straight to their entry and skip the resume label.
+    core::arch::naked_asm!(
+        r"
+        .option push
+        .option arch, +d
+        addi sp, sp, -112
+        fsd fs0, 0(sp)
+        fsd fs1, 8(sp)
+        fsd fs2, 16(sp)
+        fsd fs3, 24(sp)
+        fsd fs4, 32(sp)
+        fsd fs5, 40(sp)
+        fsd fs6, 48(sp)
+        fsd fs7, 56(sp)
+        fsd fs8, 64(sp)
+        fsd fs9, 72(sp)
+        fsd fs10, 80(sp)
+        fsd fs11, 88(sp)
+        sd ra, 96(sp)
+        lla ra, 2f
+        sd sp, 0(a0)
+        sd ra, 8(a0)
+        sd s0, 16(a0)
+        sd s1, 24(a0)
+        sd s2, 32(a0)
+        sd s3, 40(a0)
+        sd s4, 48(a0)
+        sd s5, 56(a0)
+        sd s6, 64(a0)
+        sd s7, 72(a0)
+        sd s8, 80(a0)
+        sd s9, 88(a0)
+        sd s10, 96(a0)
+        sd s11, 104(a0)
+        ld sp, 0(a1)
+        ld ra, 8(a1)
+        ld s0, 16(a1)
+        ld s1, 24(a1)
+        ld s2, 32(a1)
+        ld s3, 40(a1)
+        ld s4, 48(a1)
+        ld s5, 56(a1)
+        ld s6, 64(a1)
+        ld s7, 72(a1)
+        ld s8, 80(a1)
+        ld s9, 88(a1)
+        ld s10, 96(a1)
+        ld s11, 104(a1)
+        li a0, 0
+        li a1, 0
+        ret
+        2:
+        fld fs0, 0(sp)
+        fld fs1, 8(sp)
+        fld fs2, 16(sp)
+        fld fs3, 24(sp)
+        fld fs4, 32(sp)
+        fld fs5, 40(sp)
+        fld fs6, 48(sp)
+        fld fs7, 56(sp)
+        fld fs8, 64(sp)
+        fld fs9, 72(sp)
+        fld fs10, 80(sp)
+        fld fs11, 88(sp)
+        ld ra, 96(sp)
+        addi sp, sp, 112
+        ret
+        .option pop
+        "
     );
 }
 
@@ -137,52 +174,70 @@ impl Scheduler {
     ///    `sp` must be 16-byte aligned (e.g. `(stack_top - 16) & !15` to leave headroom).
     /// 3. Push a `GreenThread` with this context, state `Ready`, and `entry` stored for the wrapper to call.
     pub fn spawn(&mut self, entry: extern "C" fn()) {
-        todo!("alloc stack, init ctx with ra=thread_wrapper and aligned sp, push GreenThread(Ready, entry)")
+        let stack = vec![0; STACK_SIZE];
+        let stack_top = (stack.as_ptr().addr() + stack.len()) & !15;
+        self.threads.push(GreenThread {
+            ctx: TaskContext {
+                sp: stack_top as u64,
+                ra: thread_wrapper as *const () as u64,
+                ..TaskContext::default()
+            },
+            state: ThreadState::Ready,
+            _stack: Some(stack),
+            entry: Some(entry),
+        });
     }
 
-    /// Run the scheduler until all threads (except the main one) are `Finished`.
-    ///
-    /// 1. Set the global `SCHEDULER` pointer to `self` so that `yield_now` and `thread_finished` can call back.
-    /// 2. Loop: if all threads in `threads[1..]` are `Finished`, break; otherwise call `schedule_next()` (which may switch away and later return).
-    /// 3. Clear `SCHEDULER` when done.
+    /// Run the scheduler until all spawned threads are finished.
     pub fn run(&mut self) {
-        todo!("set SCHEDULER to self, loop until threads[1..] all Finished, call schedule_next, then clear SCHEDULER")
+        let scheduler = self as *mut Self;
+        let previous = SCHEDULER.replace(scheduler);
+        unsafe {
+            while (&(*scheduler).threads)[1..]
+                .iter()
+                .any(|thread| thread.state != ThreadState::Finished)
+            {
+                Self::schedule_next(scheduler);
+            }
+        }
+        SCHEDULER.set(previous);
     }
 
-    /// Find the next ready thread (starting from `current + 1` round-robin), mark current as `Ready` (if not `Finished`), mark next as `Running`, set `CURRENT_THREAD_ENTRY` if the next thread has an entry, then switch to it.
-    fn schedule_next(&mut self) {
-        todo!("round-robin find next Ready, set current Ready (if not Finished), next Running, CURRENT_THREAD_ENTRY, then switch_context")
+    /// Select the next ready thread in round-robin order.
+    unsafe fn schedule_next(scheduler: *mut Self) {
+        let (old_context, new_context) = {
+            let scheduler = unsafe { &mut *scheduler };
+            let current = scheduler.current;
+            let count = scheduler.threads.len();
+            let next = (1..count)
+                .map(|offset| (current + offset) % count)
+                .find(|&index| scheduler.threads[index].state == ThreadState::Ready);
+            let Some(next) = next else { return };
+
+            let threads = scheduler.threads.as_mut_ptr();
+            let old = unsafe { &mut *threads.add(current) };
+            let new = unsafe { &mut *threads.add(next) };
+            if old.state == ThreadState::Running {
+                old.state = ThreadState::Ready;
+            }
+            new.state = ThreadState::Running;
+            scheduler.current = next;
+            (&raw mut old.ctx, &raw const new.ctx)
+        };
+        // No Rust reference into the scheduler is held while another thread runs.
+        unsafe { switch_context(old_context, new_context) };
     }
 }
 
-impl TaskContext {
-    fn as_mut_ptr(&mut self) -> *mut TaskContext {
-        self as *mut TaskContext
-    }
-    fn as_ptr(&self) -> *const TaskContext {
-        self as *const TaskContext
-    }
+thread_local! {
+    static SCHEDULER: Cell<*mut Scheduler> = const { Cell::new(core::ptr::null_mut()) };
 }
-
-static mut SCHEDULER: *mut Scheduler = std::ptr::null_mut();
 
 /// Current thread voluntarily yields; the scheduler will pick the next ready thread.
 pub fn yield_now() {
-    unsafe {
-        if !SCHEDULER.is_null() {
-            (*SCHEDULER).schedule_next();
-        }
-    }
-}
-
-/// Mark current thread as `Finished` and switch to the next (called by `thread_wrapper` after the user entry returns).
-fn thread_finished() {
-    unsafe {
-        if !SCHEDULER.is_null() {
-            let sched = &mut *SCHEDULER;
-            sched.threads[sched.current].state = ThreadState::Finished;
-            sched.schedule_next();
-        }
+    let scheduler = SCHEDULER.get();
+    if !scheduler.is_null() {
+        unsafe { Scheduler::schedule_next(scheduler) };
     }
 }
 
@@ -192,7 +247,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
 
-    /// Tests must run serially: the scheduler uses global state (SCHEDULER, CURRENT_THREAD_ENTRY).
+    /// Keep tests that use shared result counters serialized.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     static EXEC_ORDER: AtomicU32 = AtomicU32::new(0);
